@@ -1,17 +1,21 @@
 services:
   strata:
     build: .
+    image: strata-qwen4:latest
     container_name: strata-qwen4
     restart: unless-stopped
     ports:
-      - "${STRATA_BIND:-127.0.0.1}:${STRATA_PORT:-8080}:8080"
+      # host:container use the same port, so STRATA_PORT can be changed freely
+      - "${STRATA_BIND:-127.0.0.1}:${STRATA_PORT:-8080}:${STRATA_PORT:-8080}"
     environment:
       - STRATA_PORT=${STRATA_PORT:-8080}
-      - STRATA_API_KEY=${STRATA_API_KEY}
-      - SERVED_MODEL_NAME=${SERVED_MODEL_NAME:-qwen4-35b-a3b-gsq}
-      - GPU_ID=${GPU_ID:-0}
+      # the container must listen on all interfaces for Docker's port publishing to reach it
+      - STRATA_HOST=${STRATA_HOST:-0.0.0.0}
+      - STRATA_API_KEY=${STRATA_API_KEY:-}
+      - SERVED_MODEL_NAME=${SERVED_MODEL_NAME:-qwen4-35b-a3b-gsq-rco-uncensored}
       - CONTEXT_LENGTH=${CONTEXT_LENGTH:-262144}
       - KV_CACHE=${KV_CACHE:-int8}
+      - GPU_ID=${GPU_ID:-0}
     volumes:
       - strata-data:/data
     deploy:

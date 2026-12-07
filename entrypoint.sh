@@ -1,66 +1,206 @@
-#!/bin/bash
-set -e
+#!/usr/bin/env bash
+# Turnkey launcher for the Qwen4-35B-A3B GSQ-RCO pack on Strata (RTX 3090 / sm_86).
+#
+# First start: downloads the GGUF pack (~28 GiB), splits the trunk, packs it, writes the run config,
+# then serves the OpenAI/Anthropic API. Later starts reuse everything in /data (mount it as a volume).
+#
+# Environment (all optional):
+#   STRATA_PORT         port to listen on (default 8080; also used by compose.yaml on the host side)
+#   STRATA_HOST         address inside the container (default 0.0.0.0 so Docker can publish the port)
+#   STRATA_API_KEY      API key; when empty the server runs without a key (only safe with STRATA_BIND=127.0.0.1)
+#   SERVED_MODEL_NAME   model name reported by /v1/models (default qwen4-35b-a3b-gsq-rco-uncensored)
+#   CONTEXT_LENGTH      max context tokens (default 262144)
+#   KV_CACHE            KV cache type: int8 | q4_0 | k8v4 | fp16 (default int8)
+#   EXPERT_CACHE        GPU expert cache slots (default 10240; "auto" lets the engine size it)
+#   STRATA_LOW_RAM      auto | 0 | 1: mmap the experts/PLE instead of a RAM arena (default: auto by host RAM)
+#   STRATA_PLE_IO       ram | mmap | direct | auto (default: ram with enough RAM, else mmap)
+#   STRATA_DATA_DIR     data directory (default /data)
+#   STRATA_CONFIG       use an existing run config instead of the generated one
+set -euo pipefail
 
-DATA=/data
-MODEL_DIR=$DATA/models
-PACK_DIR=$DATA/packs
-CONFIG_DIR=$DATA/configs
+REPO=/opt/strata
 
-mkdir -p "$MODEL_DIR" "$PACK_DIR" "$CONFIG_DIR"
+DATA_DIR="${STRATA_DATA_DIR:-/data}"
+MODEL_DIR="$DATA_DIR/models"
+PACK_DIR="$DATA_DIR/packs"
+CONFIG_DIR="$DATA_DIR/configs"
+LOG_DIR="$DATA_DIR/logs"
 
-# Download se não existir
-if [ ! -f "$MODEL_DIR/Qwen4-35B-A3B-GSQ-RCO-IQ3_XXS-00001-of-00002.gguf" ]; then
-  echo "Baixando pack GSQ-RCO..."
-  hf download alesha-pro/Qwen4-35B-A3B-GSQ-RCO-Uncensored-GGUF \
-    Qwen4-35B-A3B-GSQ-RCO-IQ3_XXS-00001-of-00002.gguf \
-    ngram/Qwen4-35B-A3B-ngram-IQ4_NL.gguf \
-    mmproj-F16.gguf \
-    qwen4-35b-a3b-cvec-nht.gguf \
-    dflash2-q4_0-sel4.pack \
-    expert-profile-40x256.bin \
-    --include "configs/*" \
-    --local-dir "$MODEL_DIR"
+PORT="${STRATA_PORT:-8080}"
+HOST="${STRATA_HOST:-0.0.0.0}"
+KV_CACHE="${KV_CACHE:-int8}"
+CONTEXT_LENGTH="${CONTEXT_LENGTH:-262144}"
+MODEL_NAME="${SERVED_MODEL_NAME:-qwen4-35b-a3b-gsq-rco-uncensored}"
+EXPERT_CACHE="${EXPERT_CACHE:-10240}"
+
+# The expert arena is ~11.3 GiB of RAM and the PLE table ~11 GiB: with headroom for the OS, a host under
+# ~28 GiB must use the file-backed (mmap) mode instead. Auto-detect it, with STRATA_LOW_RAM=0/1 to force either mode.
+MEM_GIB="$(awk '/^MemTotal:/ {printf "%d", $2/1024/1024}' /proc/meminfo 2>/dev/null || echo 0)"
+# A container memory limit can be lower than the host's RAM: use it when it is.
+for f in /sys/fs/cgroup/memory.max /sys/fs/cgroup/memory/memory.limit_in_bytes; do
+  [ -r "$f" ] || continue
+  lim="$(cat "$f" 2>/dev/null || true)"
+  case "$lim" in ''|max|*[!0-9]*) continue ;; esac
+  lim_gib=$((lim / 1073741824))
+  if [ "$lim_gib" -gt 0 ] && [ "$lim_gib" -lt "$MEM_GIB" ]; then MEM_GIB="$lim_gib"; fi
+done
+case "${STRATA_LOW_RAM:-auto}" in
+  0) LOW_RAM=0 ;;
+  1) LOW_RAM=1 ;;
+  *) if [ "$MEM_GIB" -ge 28 ]; then LOW_RAM=0; else LOW_RAM=1; fi ;;
+esac
+if [ "$LOW_RAM" -eq 1 ]; then
+  PLE_IO="${STRATA_PLE_IO:-mmap}"
+  EXPERT_ARGS_JSON='    "--mmap-experts",'
+else
+  PLE_IO="${STRATA_PLE_IO:-ram}"
+  EXPERT_ARGS_JSON=''
 fi
 
-# Split + pack (uma vez)
-if [ ! -d "$PACK_DIR/qwen4-gsq-iq3xxs" ]; then
-  echo "Preparando trunk + pack..."
-  python3 terminal/tools/qwen4_split_gguf.py \
-    --gguf "$MODEL_DIR/Qwen4-35B-A3B-GSQ-RCO-IQ3_XXS-00001-of-00002.gguf" \
-    --out "$MODEL_DIR/Qwen4-35B-A3B-GSQ-RCO-IQ3_XXS-trunk40.gguf"
+MODEL_REPO="alesha-pro/Qwen4-35B-A3B-GSQ-RCO-Uncensored-GGUF"
+MAIN_GGUF="$MODEL_DIR/Qwen4-35B-A3B-GSQ-RCO-IQ3_XXS-00001-of-00002.gguf"
+TRUNK_GGUF="$MODEL_DIR/Qwen4-35B-A3B-GSQ-RCO-IQ3_XXS-trunk40.gguf"
+NGRAM_GGUF="$MODEL_DIR/ngram/Qwen4-35B-A3B-ngram-IQ4_NL.gguf"
+MMPROJ="$MODEL_DIR/mmproj-F16.gguf"
+CVEC="$MODEL_DIR/qwen4-35b-a3b-cvec-nht.gguf"
+DRAFT_PACK="$MODEL_DIR/dflash2-q4_0-sel4.pack"
+EXPERT_PROFILE="$MODEL_DIR/expert-profile-40x256.bin"
+DRAFT_VOCAB="$REPO/terminal/data/draft_vocab.bin"
 
-  python3 terminal/tools/iq_pack.py \
-    --gguf "$MODEL_DIR/Qwen4-35B-A3B-GSQ-RCO-IQ3_XXS-trunk40.gguf" \
-    --out "$PACK_DIR/qwen4-gsq-iq3xxs" --compat-bf16
-fi
-
-# Ajusta config básico (você pode expandir)
+PACK="$PACK_DIR/qwen4-gsq-iq3xxs"
+TOKENIZER="$PACK/tokenizer"
 CONFIG="$CONFIG_DIR/strata.json"
-if [ ! -f "$CONFIG" ]; then
+
+log()  { printf '\n[strata] %s\n' "$*"; }
+warn() { printf '[strata] WARNING: %s\n' "$*" >&2; }
+die()  { printf '[strata] ERROR: %s\n' "$*" >&2; exit 1; }
+
+require_file() {
+  [ -f "$1" ] || die "missing required file: $1 (delete $MODEL_DIR/.download-complete and restart to download it again)"
+}
+
+mkdir -p "$MODEL_DIR" "$PACK_DIR" "$CONFIG_DIR" "$LOG_DIR"
+
+# ---- 1. model files (resumable; huggingface_hub reuses what is already on disk)
+need_download=0
+for f in "$MAIN_GGUF" "$NGRAM_GGUF" "$MMPROJ" "$CVEC" "$DRAFT_PACK" "$EXPERT_PROFILE"; do
+  [ -f "$f" ] || need_download=1
+done
+[ -f "$MODEL_DIR/.download-complete" ] || need_download=1
+if [ "$need_download" -eq 1 ]; then
+  command -v hf >/dev/null 2>&1 || die "the 'hf' command (huggingface_hub) is not installed"
+  rm -f "$MODEL_DIR/.download-complete"
+  log "Downloading $MODEL_REPO (~28 GiB, resumable)..."
+  hf download "$MODEL_REPO" \
+    "Qwen4-35B-A3B-GSQ-RCO-IQ3_XXS-00001-of-00002.gguf" \
+    "ngram/Qwen4-35B-A3B-ngram-IQ4_NL.gguf" \
+    "mmproj-F16.gguf" \
+    "qwen4-35b-a3b-cvec-nht.gguf" \
+    "dflash2-q4_0-sel4.pack" \
+    "expert-profile-40x256.bin" \
+    --local-dir "$MODEL_DIR"
+  touch "$MODEL_DIR/.download-complete"
+fi
+for f in "$MAIN_GGUF" "$NGRAM_GGUF" "$MMPROJ" "$CVEC" "$DRAFT_PACK" "$EXPERT_PROFILE"; do
+  require_file "$f"
+done
+
+# ---- 2. trunk view of the GGUF (single shard, MTP block and PLE table removed)
+if [ ! -f "$TRUNK_GGUF" ]; then
+  log "Splitting the trunk (one time)..."
+  rm -f "$TRUNK_GGUF.part"
+  python3 "$REPO/terminal/tools/qwen4_split_gguf.py" --gguf "$MAIN_GGUF" --out "$TRUNK_GGUF.part"
+  mv "$TRUNK_GGUF.part" "$TRUNK_GGUF"
+fi
+require_file "$TRUNK_GGUF"
+
+# ---- 3. pack + tokenizer (native_experts.txt is written last, so it is the completion marker)
+if [ ! -f "$PACK/native_experts.txt" ] || [ ! -f "$TOKENIZER/vocab.json" ]; then
+  log "Packing the model and exporting the tokenizer (one time)..."
+  rm -rf "$PACK.part"
+  python3 "$REPO/terminal/tools/iq_pack.py" --gguf "$TRUNK_GGUF" --out "$PACK.part" --compat-bf16
+  rm -rf "$PACK"
+  mv "$PACK.part" "$PACK"
+fi
+require_file "$PACK/native_experts.txt"
+require_file "$TOKENIZER/vocab.json"
+require_file "$TOKENIZER/chat_template.jinja"
+require_file "$DRAFT_VOCAB"
+
+# ---- 4. run config (regenerated on every start; set STRATA_CONFIG to keep your own)
+if [ -z "${STRATA_CONFIG:-}" ]; then
+  STRATA_CONFIG="$CONFIG"
   cat > "$CONFIG" <<EOF
 {
-  "exe": "/opt/strata/build/strata",
-  "model_name": "${SERVED_MODEL_NAME:-qwen4-35b-a3b-gsq}",
-  "port": ${STRATA_PORT:-8080},
+  "exe": "$REPO/build/strata",
   "args": [
-    "--pack", "$PACK_DIR/qwen4-gsq-iq3xxs",
-    "--native", "$MODEL_DIR/Qwen4-35B-A3B-GSQ-RCO-IQ3_XXS-trunk40.gguf",
-    "--ple-gguf", "$MODEL_DIR/ngram/Qwen4-35B-A3B-ngram-IQ4_NL.gguf",
-    "--ple-io", "ram",
-    "--kv", "${KV_CACHE:-int8}",
-    "--max-context", "${CONTEXT_LENGTH:-262144}",
-    "--expert-profile", "$MODEL_DIR/expert-profile-40x256.bin",
-    "--expert-cache", "10240",
-    "--vision"
-  ]
+    "--pack", "$PACK",
+    "--native", "$TRUNK_GGUF",
+    "--ple-gguf", "$NGRAM_GGUF",
+    "--ple-io", "$PLE_IO",
+    "--kv", "$KV_CACHE",
+    "--max-context", $CONTEXT_LENGTH,
+    "--vram-reserve-mib", "128",
+    "--expert-profile", "$EXPERT_PROFILE",
+    "--expert-cache", "$EXPERT_CACHE",
+$EXPERT_ARGS_JSON
+    "--draft", "dflash2",
+    "--draft-model", "$DRAFT_PACK",
+    "--draft-tap", "block-input",
+    "--draft-conf", "0.35",
+    "--mtp-draft-vocab", "$DRAFT_VOCAB",
+    "--spec", "8",
+    "--draft-cap", "64",
+    "--lookup-max-t", "64",
+    "--lookup-sizes", "16,32,48,64",
+    "--prefill", "512",
+    "--vision",
+    "--control-vector-scaled", "$CVEC:1.0",
+    "--cvec-mode", "project",
+    "--control-vector-layer-range", "1", "39"
+  ],
+  "vision": {
+    "exe": "$REPO/build-vision/bin/strata-vision",
+    "mmproj": "$MMPROJ",
+    "model": "$TRUNK_GGUF",
+    "gpu": false
+  },
+  "cwd": "$REPO",
+  "tokenizer": "$TOKENIZER",
+  "model_name": "$MODEL_NAME",
+  "log": "$LOG_DIR/strata.log",
+  "host": "$HOST",
+  "port": $PORT
 }
 EOF
 fi
+[ -f "$STRATA_CONFIG" ] || die "STRATA_CONFIG=$STRATA_CONFIG does not exist"
 
-export CUDA_VISIBLE_DEVICES=${GPU_ID:-0}
+# ---- 5. serve
+# Defaults from this pack's measured 1x RTX 3090 recipe (all overridable).
+export CUDA_DEVICE_ORDER="${CUDA_DEVICE_ORDER:-PCI_BUS_ID}"
+export STRATA_NO_ARENA_THP="${STRATA_NO_ARENA_THP:-1}"
+export STRATA_GDN_SPLIT="${STRATA_GDN_SPLIT:-16}"
+export STRATA_MOE_SH9="${STRATA_MOE_SH9:-0}"
 
-exec python3 terminal/serve/server.py \
-  --engine strata \
-  --config "$CONFIG" \
-  --port "${STRATA_PORT:-8080}" \
-  --api-key "${STRATA_API_KEY:-}"
+if [ "$LOW_RAM" -eq 1 ]; then
+  log "Low-RAM mode (${MEM_GIB} GiB): experts and PLE table are file-backed (mmap), expert cache $EXPERT_CACHE slots"
+fi
+
+API_KEY="${STRATA_API_KEY:-}"
+if [ -z "$API_KEY" ]; then
+  # server.py refuses an empty --api-key, and an empty STRATA_API_KEY makes it refuse too: leave both out
+  unset STRATA_API_KEY
+  warn "No STRATA_API_KEY set: the API is served without authentication. Keep STRATA_BIND=127.0.0.1 or set a key."
+fi
+
+log "Starting Strata on $HOST:$PORT (model: $MODEL_NAME)"
+if [ -n "$API_KEY" ]; then
+  exec python3 "$REPO/terminal/serve/server.py" \
+    --engine strata --config "$STRATA_CONFIG" \
+    --host "$HOST" --port "$PORT" --api-key "$API_KEY"
+else
+  exec python3 "$REPO/terminal/serve/server.py" \
+    --engine strata --config "$STRATA_CONFIG" \
+    --host "$HOST" --port "$PORT"
+fi
