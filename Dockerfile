@@ -59,7 +59,8 @@ RUN set -e; \
     && cmake --build build-vision --target strata-vision -j "$jobs"
 
 COPY entrypoint.sh /entrypoint.sh
-RUN chmod +x /entrypoint.sh
+COPY strata-wrapper.sh /usr/local/bin/strata
+RUN chmod +x /entrypoint.sh /usr/local/bin/strata
 
 VOLUME ["/data"]
 EXPOSE 8080

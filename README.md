@@ -36,6 +36,18 @@ curl -s http://127.0.0.1:8080/v1/chat/completions \
        "messages":[{"role":"user","content":"Reply with exactly one word: pong"}]}'
 ```
 
+## Monitoring
+
+The Terminal is included in the image. A wrapper points it at the running server and passes the API key automatically:
+
+```bash
+docker exec strata-qwen4 strata monitor --once          # one snapshot
+docker exec strata-qwen4 strata monitor --once --json   # same, JSON
+docker exec -it strata-qwen4 strata monitor             # live TUI
+```
+
+Without the wrapper: `/opt/strata/terminal/bin/strata monitor --once --url http://127.0.0.1:8080`.
+
 ## Configuration
 
 All settings are environment variables (see `.env.example`):
