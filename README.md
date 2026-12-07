@@ -61,7 +61,8 @@ All settings are environment variables (see `.env.example`):
 | `CONTEXT_LENGTH` | `262144` | max context tokens |
 | `KV_CACHE` | `int8` | `int8`, `q4_0`, `k8v4` or `fp16` |
 | `STRATA_VISION` | `1` | `1` reads pictures, `0` starts text-only (and skips the mmproj download) |
-| `STRATA_PARALLEL` | `1` | concurrent request slots; each slot needs KV VRAM, so pair it with a smaller `CONTEXT_LENGTH` |
+| `STRATA_PARALLEL` | `1` | concurrent request slots; the expert cache becomes `auto` so 2+ slots fit |
+| `EXPERT_CACHE` | `10240` (or `auto` when parallel > 1) | GPU expert slots; a number forces it |
 | `STRATA_PLE_IO` | `ram` (or `mmap` on low-RAM hosts) | n-gram (PLE) table: `ram`, `mmap`, `direct` or `auto` |
 | `STRATA_LOW_RAM` | `auto` | `1` forces file-backed experts (auto: on hosts with <28 GiB RAM) |
 | `GPU_ID` | `0` | host GPU reserved by compose |
@@ -73,7 +74,10 @@ Examples:
 # text only (no mmproj, no picture reader)
 STRATA_VISION=0 docker compose up -d
 
-# two concurrent requests; lower the context so both KV caches fit
+# two concurrent requests at the default 256K: the expert cache shrinks to fit (DFlash2 stays on)
+STRATA_PARALLEL=2 docker compose up -d
+
+# faster per-request: keep all experts resident and lower the context instead
 STRATA_PARALLEL=2 CONTEXT_LENGTH=65536 docker compose up -d
 ```
 

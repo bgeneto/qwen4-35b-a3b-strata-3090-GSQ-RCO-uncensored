@@ -39,7 +39,6 @@ HOST="${STRATA_HOST:-0.0.0.0}"
 KV_CACHE="${KV_CACHE:-int8}"
 CONTEXT_LENGTH="${CONTEXT_LENGTH:-262144}"
 MODEL_NAME="${SERVED_MODEL_NAME:-qwen4-35b-a3b-gsq-rco-uncensored}"
-EXPERT_CACHE="${EXPERT_CACHE:-10240}"
 
 VISION_ON=1
 case "$(printf '%s' "${STRATA_VISION:-1}" | tr 'A-Z' 'a-z')" in
@@ -56,6 +55,24 @@ esac
 if [ "$PARALLEL" -lt 1 ]; then
   warn "STRATA_PARALLEL must be at least 1 (got '$PARALLEL'); using 1"
   PARALLEL=1
+fi
+
+# One request keeps all 10,240 experts resident. More slots need VRAM for their KV caches, so by
+# default let the engine size the cache to what fits ("auto"); set EXPERT_CACHE to override.
+if [ -n "${EXPERT_CACHE:-}" ]; then
+  : # explicit
+elif [ "$PARALLEL" -gt 1 ]; then
+  EXPERT_CACHE=auto
+else
+  EXPERT_CACHE=10240
+fi
+if [ "$PARALLEL" -gt 1 ] && [ "$EXPERT_CACHE" != "auto" ]; then
+  case "${CONTEXT_LENGTH:-}" in
+    ''|*[!0-9]*) ;;
+    *) if [ "$CONTEXT_LENGTH" -gt 131072 ]; then
+         warn "STRATA_PARALLEL=$PARALLEL with CONTEXT_LENGTH=$CONTEXT_LENGTH and EXPERT_CACHE=$EXPERT_CACHE may need more VRAM than a 24 GB card; use EXPERT_CACHE=auto or a smaller CONTEXT_LENGTH"
+       fi ;;
+  esac
 fi
 
 # The expert arena is ~11.3 GiB of RAM and the PLE table ~11 GiB: with headroom for the OS, a host under
@@ -299,7 +316,7 @@ else
   log "Vision: off (text only)"
 fi
 if [ "$PARALLEL" -gt 1 ]; then
-  log "Parallel request slots: $PARALLEL"
+  log "Parallel request slots: $PARALLEL (expert cache: $EXPERT_CACHE)"
 fi
 
 API_KEY="${STRATA_API_KEY:-}"
