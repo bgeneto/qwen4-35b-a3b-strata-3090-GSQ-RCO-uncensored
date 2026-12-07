@@ -17,6 +17,8 @@ split/pack step happen only on the first start.
 ```bash
 cp .env.example .env
 # edit .env: set a real STRATA_API_KEY (openssl rand -hex 24)
+# optional: sampling / reasoning_effort overrides
+cp strata-data/configs/extra.json.example strata-data/configs/extra.json
 docker compose up -d --build
 docker compose logs -f
 ```
@@ -62,6 +64,35 @@ STRATA_VISION=0 docker compose up -d
 # two concurrent requests; lower the context so both KV caches fit
 STRATA_PARALLEL=2 CONTEXT_LENGTH=65536 docker compose up -d
 ```
+
+### Sampling and reasoning effort
+
+The run config is regenerated on every start, so put persistent overrides in
+`./strata-data/configs/extra.json` (automatically merged), or pass `STRATA_EXTRA_CONFIG` as inline JSON.
+A tracked template is provided:
+
+```bash
+cp strata-data/configs/extra.json.example strata-data/configs/extra.json
+```
+
+Then edit `extra.json` (it is gitignored; the `.example` is not):
+
+```json
+{
+  "reasoning_effort": "xhigh",
+  "sampling": {
+    "temperature": 0.7,
+    "top_p": 0.8,
+    "top_k": 20,
+    "repetition_penalty": 1.05
+  }
+}
+```
+
+- `reasoning_effort` is the thinking level for requests that do not name one (`none`, `low`, `medium`, `high`, `xhigh` for Qwen4).
+- `sampling` supplies defaults for fields a request leaves out (temperature, top_p, top_k, min_p, repetition_penalty, frequency_penalty, presence_penalty, penalty_last_n, seed).
+- `"extra_args": [...]` appends engine flags to the generated arguments.
+- Restart with `docker compose up -d` to apply the file. Settings managed by the container (`args`, `vision`, `port`, `parallel`, paths) cannot be overridden there.
 
 ## Requirements
 

@@ -12,4 +12,7 @@ CLAUDE.local.md
 .env
 bench/quality-data/
 profiles/
-strata-data/
+strata-data/*
+!strata-data/configs/
+strata-data/configs/*
+!strata-data/configs/extra.json.example

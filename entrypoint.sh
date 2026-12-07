@@ -18,6 +18,8 @@
 #   STRATA_PLE_IO       ram | mmap | direct | auto (default: ram with enough RAM, else mmap)
 #   STRATA_DATA_DIR     data directory (default /data)
 #   STRATA_CONFIG       use an existing run config instead of the generated one
+#   STRATA_EXTRA_CONFIG       inline JSON merged into the generated config (reasoning_effort, sampling, ...)
+#   STRATA_EXTRA_CONFIG_FILE  JSON override file (default: /data/configs/extra.json if it exists)
 set -euo pipefail
 
 REPO=/opt/strata
@@ -98,6 +100,74 @@ require_file() {
   [ -f "$1" ] || die "missing required file: $1 (delete $MODEL_DIR/.download-complete and restart to download it again)"
 }
 
+# Merge user settings (reasoning_effort, sampling, api_monitor, ...) into the generated run config.
+# Sources: ./strata-data/configs/extra.json (default) and/or STRATA_EXTRA_CONFIG inline JSON.
+# "extra_args" appends engine flags; infrastructure keys stay managed by this script.
+apply_extra_config() {
+  local inline="${STRATA_EXTRA_CONFIG:-}"
+  local file="${STRATA_EXTRA_CONFIG_FILE:-$CONFIG_DIR/extra.json}"
+  if [ -n "${STRATA_EXTRA_CONFIG_FILE:-}" ] && [ ! -f "$file" ]; then
+    die "STRATA_EXTRA_CONFIG_FILE=$file does not exist"
+  fi
+  if [ -z "$inline" ] && [ ! -f "$file" ]; then
+    return 0
+  fi
+  EXTRA_INLINE="$inline" EXTRA_FILE="$file" python3 - "$CONFIG" <<'PY'
+import json, os, sys
+
+cfg_path = sys.argv[1]
+protected = {"exe", "arch", "args", "cwd", "tokenizer", "vision", "host", "port", "parallel",
+             "model_name", "log"}
+sources = []
+file = os.environ.get("EXTRA_FILE", "")
+if file and os.path.isfile(file):
+    try:
+        with open(file, encoding="utf-8-sig") as fh:
+            sources.append((file, json.load(fh)))
+    except Exception as exc:  # noqa: BLE001
+        print(f"[strata] ERROR: cannot read extra config {file}: {exc}", file=sys.stderr)
+        sys.exit(2)
+inline = os.environ.get("EXTRA_INLINE", "").strip()
+if inline:
+    try:
+        sources.append(("STRATA_EXTRA_CONFIG", json.loads(inline)))
+    except Exception as exc:  # noqa: BLE001
+        print(f"[strata] ERROR: STRATA_EXTRA_CONFIG is not valid JSON: {exc}", file=sys.stderr)
+        sys.exit(2)
+
+with open(cfg_path, encoding="utf-8") as fh:
+    cfg = json.load(fh)
+applied = set()
+
+def merge(dst, src):
+    for key, value in src.items():
+        if key == "extra_args":
+            if isinstance(value, list):
+                dst.setdefault("args", []).extend(str(x) for x in value)
+            else:
+                print("[strata] WARNING: extra config 'extra_args' must be a list; ignored", file=sys.stderr)
+            continue
+        if key in protected:
+            print(f"[strata] WARNING: extra config {key!r} is managed by the container; ignored", file=sys.stderr)
+            continue
+        if isinstance(value, dict) and isinstance(dst.get(key), dict):
+            merge(dst[key], value)
+        else:
+            dst[key] = value
+        applied.add(key)
+
+for name, obj in sources:
+    if not isinstance(obj, dict):
+        print(f"[strata] ERROR: extra config {name} must be a JSON object", file=sys.stderr)
+        sys.exit(2)
+    merge(cfg, obj)
+with open(cfg_path, "w", encoding="utf-8") as fh:
+    json.dump(cfg, fh, indent=2)
+    fh.write("\n")
+print("[strata] config overrides applied: " + ", ".join(sorted(applied)))
+PY
+}
+
 mkdir -p "$MODEL_DIR" "$PACK_DIR" "$CONFIG_DIR" "$LOG_DIR"
 
 # ---- 1. model files (resumable; huggingface_hub reuses what is already on disk)
@@ -172,6 +242,7 @@ if [ -z "${STRATA_CONFIG:-}" ]; then
   cat > "$CONFIG" <<EOF
 {
   "exe": "$REPO/build/strata",
+  "arch": "qwen4exp_q4_lite",
   "args": [
     "--pack", "$PACK",
     "--native", "$TRUNK_GGUF",
@@ -208,6 +279,7 @@ $VISION_BLOCK_JSON
   "parallel": $PARALLEL
 }
 EOF
+  apply_extra_config
 fi
 [ -f "$STRATA_CONFIG" ] || die "STRATA_CONFIG=$STRATA_CONFIG does not exist"
 

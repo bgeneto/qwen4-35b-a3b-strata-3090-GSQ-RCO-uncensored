@@ -20,6 +20,8 @@ services:
       - STRATA_LOW_RAM=${STRATA_LOW_RAM:-auto}
       - STRATA_PLE_IO=${STRATA_PLE_IO:-}
       - EXPERT_CACHE=${EXPERT_CACHE:-10240}
+      - STRATA_EXTRA_CONFIG=${STRATA_EXTRA_CONFIG:-}
+      - STRATA_EXTRA_CONFIG_FILE=${STRATA_EXTRA_CONFIG_FILE:-}
       - GPU_ID=${GPU_ID:-0}
     volumes:
       # everything (models, trunk, pack, tokenizer, configs, logs) lives in the repo under ./strata-data
