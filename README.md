@@ -46,10 +46,22 @@ All settings are environment variables (see `.env.example`):
 | `SERVED_MODEL_NAME` | `qwen4-35b-a3b-gsq-rco-uncensored` | id reported by `/v1/models` |
 | `CONTEXT_LENGTH` | `262144` | max context tokens |
 | `KV_CACHE` | `int8` | `int8`, `q4_0`, `k8v4` or `fp16` |
+| `STRATA_VISION` | `1` | `1` reads pictures, `0` starts text-only (and skips the mmproj download) |
+| `STRATA_PARALLEL` | `1` | concurrent request slots; each slot needs KV VRAM, so pair it with a smaller `CONTEXT_LENGTH` |
 | `STRATA_PLE_IO` | `ram` (or `mmap` on low-RAM hosts) | n-gram (PLE) table: `ram`, `mmap`, `direct` or `auto` |
 | `STRATA_LOW_RAM` | `auto` | `1` forces file-backed experts (auto: on hosts with <28 GiB RAM) |
 | `GPU_ID` | `0` | host GPU reserved by compose |
 | `STRATA_CONFIG` | generated | use your own run config JSON |
+
+Examples:
+
+```bash
+# text only (no mmproj, no picture reader)
+STRATA_VISION=0 docker compose up -d
+
+# two concurrent requests; lower the context so both KV caches fit
+STRATA_PARALLEL=2 CONTEXT_LENGTH=65536 docker compose up -d
+```
 
 ## Requirements
 

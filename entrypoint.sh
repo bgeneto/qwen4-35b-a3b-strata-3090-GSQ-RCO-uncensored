@@ -12,6 +12,8 @@
 #   CONTEXT_LENGTH      max context tokens (default 262144)
 #   KV_CACHE            KV cache type: int8 | q4_0 | k8v4 | fp16 (default int8)
 #   EXPERT_CACHE        GPU expert cache slots (default 10240; "auto" lets the engine size it)
+#   STRATA_VISION       1 | 0: read pictures (default 1; 0 skips the mmproj download and the reader)
+#   STRATA_PARALLEL     concurrent request slots (default 1; >1 needs more VRAM for the KV caches)
 #   STRATA_LOW_RAM      auto | 0 | 1: mmap the experts/PLE instead of a RAM arena (default: auto by host RAM)
 #   STRATA_PLE_IO       ram | mmap | direct | auto (default: ram with enough RAM, else mmap)
 #   STRATA_DATA_DIR     data directory (default /data)
@@ -19,6 +21,10 @@
 set -euo pipefail
 
 REPO=/opt/strata
+
+log()  { printf '\n[strata] %s\n' "$*"; }
+warn() { printf '[strata] WARNING: %s\n' "$*" >&2; }
+die()  { printf '[strata] ERROR: %s\n' "$*" >&2; exit 1; }
 
 DATA_DIR="${STRATA_DATA_DIR:-/data}"
 MODEL_DIR="$DATA_DIR/models"
@@ -32,6 +38,23 @@ KV_CACHE="${KV_CACHE:-int8}"
 CONTEXT_LENGTH="${CONTEXT_LENGTH:-262144}"
 MODEL_NAME="${SERVED_MODEL_NAME:-qwen4-35b-a3b-gsq-rco-uncensored}"
 EXPERT_CACHE="${EXPERT_CACHE:-10240}"
+
+VISION_ON=1
+case "$(printf '%s' "${STRATA_VISION:-1}" | tr 'A-Z' 'a-z')" in
+  0|off|no|false) VISION_ON=0 ;;
+esac
+
+PARALLEL="${STRATA_PARALLEL:-1}"
+case "$PARALLEL" in
+  ''|*[!0-9]*)
+    warn "STRATA_PARALLEL must be a positive whole number (got '$PARALLEL'); using 1"
+    PARALLEL=1
+    ;;
+esac
+if [ "$PARALLEL" -lt 1 ]; then
+  warn "STRATA_PARALLEL must be at least 1 (got '$PARALLEL'); using 1"
+  PARALLEL=1
+fi
 
 # The expert arena is ~11.3 GiB of RAM and the PLE table ~11 GiB: with headroom for the OS, a host under
 # ~28 GiB must use the file-backed (mmap) mode instead. Auto-detect it, with STRATA_LOW_RAM=0/1 to force either mode.
@@ -71,10 +94,6 @@ PACK="$PACK_DIR/qwen4-gsq-iq3xxs"
 TOKENIZER="$PACK/tokenizer"
 CONFIG="$CONFIG_DIR/strata.json"
 
-log()  { printf '\n[strata] %s\n' "$*"; }
-warn() { printf '[strata] WARNING: %s\n' "$*" >&2; }
-die()  { printf '[strata] ERROR: %s\n' "$*" >&2; exit 1; }
-
 require_file() {
   [ -f "$1" ] || die "missing required file: $1 (delete $MODEL_DIR/.download-complete and restart to download it again)"
 }
@@ -82,8 +101,20 @@ require_file() {
 mkdir -p "$MODEL_DIR" "$PACK_DIR" "$CONFIG_DIR" "$LOG_DIR"
 
 # ---- 1. model files (resumable; huggingface_hub reuses what is already on disk)
+DOWN_FILES=(
+  "Qwen4-35B-A3B-GSQ-RCO-IQ3_XXS-00001-of-00002.gguf"
+  "ngram/Qwen4-35B-A3B-ngram-IQ4_NL.gguf"
+  "qwen4-35b-a3b-cvec-nht.gguf"
+  "dflash2-q4_0-sel4.pack"
+  "expert-profile-40x256.bin"
+)
+REQUIRED_FILES=("$MAIN_GGUF" "$NGRAM_GGUF" "$CVEC" "$DRAFT_PACK" "$EXPERT_PROFILE")
+if [ "$VISION_ON" -eq 1 ]; then
+  DOWN_FILES+=("mmproj-F16.gguf")
+  REQUIRED_FILES+=("$MMPROJ")
+fi
 need_download=0
-for f in "$MAIN_GGUF" "$NGRAM_GGUF" "$MMPROJ" "$CVEC" "$DRAFT_PACK" "$EXPERT_PROFILE"; do
+for f in "${REQUIRED_FILES[@]}"; do
   [ -f "$f" ] || need_download=1
 done
 [ -f "$MODEL_DIR/.download-complete" ] || need_download=1
@@ -91,17 +122,10 @@ if [ "$need_download" -eq 1 ]; then
   command -v hf >/dev/null 2>&1 || die "the 'hf' command (huggingface_hub) is not installed"
   rm -f "$MODEL_DIR/.download-complete"
   log "Downloading $MODEL_REPO (~28 GiB, resumable)..."
-  hf download "$MODEL_REPO" \
-    "Qwen4-35B-A3B-GSQ-RCO-IQ3_XXS-00001-of-00002.gguf" \
-    "ngram/Qwen4-35B-A3B-ngram-IQ4_NL.gguf" \
-    "mmproj-F16.gguf" \
-    "qwen4-35b-a3b-cvec-nht.gguf" \
-    "dflash2-q4_0-sel4.pack" \
-    "expert-profile-40x256.bin" \
-    --local-dir "$MODEL_DIR"
+  hf download "$MODEL_REPO" "${DOWN_FILES[@]}" --local-dir "$MODEL_DIR"
   touch "$MODEL_DIR/.download-complete"
 fi
-for f in "$MAIN_GGUF" "$NGRAM_GGUF" "$MMPROJ" "$CVEC" "$DRAFT_PACK" "$EXPERT_PROFILE"; do
+for f in "${REQUIRED_FILES[@]}"; do
   require_file "$f"
 done
 
@@ -128,6 +152,21 @@ require_file "$TOKENIZER/chat_template.jinja"
 require_file "$DRAFT_VOCAB"
 
 # ---- 4. run config (regenerated on every start; set STRATA_CONFIG to keep your own)
+if [ "$VISION_ON" -eq 1 ]; then
+  VISION_ARG_JSON='    "--vision",'
+  VISION_BLOCK_JSON="$(cat <<EOF
+  "vision": {
+    "exe": "$REPO/build-vision/bin/strata-vision",
+    "mmproj": "$MMPROJ",
+    "model": "$TRUNK_GGUF",
+    "gpu": false
+  },
+EOF
+)"
+else
+  VISION_ARG_JSON=''
+  VISION_BLOCK_JSON=''
+fi
 if [ -z "${STRATA_CONFIG:-}" ]; then
   STRATA_CONFIG="$CONFIG"
   cat > "$CONFIG" <<EOF
@@ -154,23 +193,19 @@ $EXPERT_ARGS_JSON
     "--lookup-max-t", "64",
     "--lookup-sizes", "16,32,48,64",
     "--prefill", "512",
-    "--vision",
+$VISION_ARG_JSON
     "--control-vector-scaled", "$CVEC:1.0",
     "--cvec-mode", "project",
     "--control-vector-layer-range", "1", "39"
   ],
-  "vision": {
-    "exe": "$REPO/build-vision/bin/strata-vision",
-    "mmproj": "$MMPROJ",
-    "model": "$TRUNK_GGUF",
-    "gpu": false
-  },
+$VISION_BLOCK_JSON
   "cwd": "$REPO",
   "tokenizer": "$TOKENIZER",
   "model_name": "$MODEL_NAME",
   "log": "$LOG_DIR/strata.log",
   "host": "$HOST",
-  "port": $PORT
+  "port": $PORT,
+  "parallel": $PARALLEL
 }
 EOF
 fi
@@ -185,6 +220,14 @@ export STRATA_MOE_SH9="${STRATA_MOE_SH9:-0}"
 
 if [ "$LOW_RAM" -eq 1 ]; then
   log "Low-RAM mode (${MEM_GIB} GiB): experts and PLE table are file-backed (mmap), expert cache $EXPERT_CACHE slots"
+fi
+if [ "$VISION_ON" -eq 1 ]; then
+  log "Vision: on"
+else
+  log "Vision: off (text only)"
+fi
+if [ "$PARALLEL" -gt 1 ]; then
+  log "Parallel request slots: $PARALLEL"
 fi
 
 API_KEY="${STRATA_API_KEY:-}"
