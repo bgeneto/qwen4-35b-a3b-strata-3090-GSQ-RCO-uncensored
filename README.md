@@ -9,7 +9,7 @@ Anthropic compatible API with:
 - CPU vision encoder (reads pictures with 0 MiB of VRAM)
 - the uncensored control vector active on every request
 
-Everything is persisted in the `strata-data` volume, so the ~28 GiB download and the one-time
+Everything is persisted in `./strata-data/` inside the repo (gitignored), so the ~28 GiB download and the one-time
 split/pack step happen only on the first start.
 
 ## Quick start
@@ -56,7 +56,7 @@ All settings are environment variables (see `.env.example`):
 - NVIDIA driver with CUDA 12.8+ support (the image ships the CUDA 12.8 runtime)
 - [NVIDIA Container Toolkit](https://docs.nvidia.com/datacenter/cloud-native/container-toolkit/)
   and Docker / Docker Compose
-- at least ~60 GiB free inside the `strata-data` volume for the download, trunk and pack
+- at least ~60 GiB free in `./strata-data/` for the download, trunk and pack
 
 ## How it works
 
@@ -69,5 +69,5 @@ All settings are environment variables (see `.env.example`):
 3. Finished steps are marked (`.download-complete`, `native_experts.txt`, `tokenizer/vocab.json`), so a
    restart or an interrupted first start resumes instead of redoing them.
 
-To rebuild the prepared files from scratch, remove the volume or just `/data/packs` and
-`/data/models/.download-complete`.
+To rebuild the prepared files from scratch, remove `./strata-data/packs` and
+`./strata-data/models/.download-complete` (or the whole `./strata-data` directory).

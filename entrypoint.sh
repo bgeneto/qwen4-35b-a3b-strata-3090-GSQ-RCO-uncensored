@@ -2,7 +2,7 @@
 # Turnkey launcher for the Qwen4-35B-A3B GSQ-RCO pack on Strata (RTX 3090 / sm_86).
 #
 # First start: downloads the GGUF pack (~28 GiB), splits the trunk, packs it, writes the run config,
-# then serves the OpenAI/Anthropic API. Later starts reuse everything in /data (mount it as a volume).
+# then serves the OpenAI/Anthropic API. Later starts reuse everything in /data (compose.yaml bind-mounts ./strata-data).
 #
 # Environment (all optional):
 #   STRATA_PORT         port to listen on (default 8080; also used by compose.yaml on the host side)

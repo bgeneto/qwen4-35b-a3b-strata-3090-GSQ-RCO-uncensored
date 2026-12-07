@@ -17,7 +17,8 @@ services:
       - KV_CACHE=${KV_CACHE:-int8}
       - GPU_ID=${GPU_ID:-0}
     volumes:
-      - strata-data:/data
+      # everything (models, trunk, pack, tokenizer, configs, logs) lives in the repo under ./strata-data
+      - ./strata-data:/data
     deploy:
       resources:
         reservations:
@@ -29,6 +30,3 @@ services:
       memlock: -1
     shm_size: 2g
     stop_grace_period: 120s
-
-volumes:
-  strata-data:
